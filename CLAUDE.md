@@ -2,6 +2,14 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## 硬性规则：GMGN 授权
+
+授权链接是一次性的。监控进程里的浏览器打开该链接并等待 8 秒，即完成登录。禁止额外操作。失效后的操作步骤见 `docs/gmgn_auth_refresh.md`。
+
+1. 禁止操作者（含 AI）用 curl、浏览器、预览或任何请求访问 `https://gmgn.ai/tglogin?...`。只能把链接写入 `gmgn_twitter_monitor/config.py` 的 `AUTH_URL`，再重启服务，让进程自己打开一次。
+2. 禁止修改 `gmgn_twitter_monitor/browser.py` 的 `run_first_login_if_needed`。它只能 `page.goto(AUTH_URL)`，然后 `wait_for_timeout(8000)`。禁止先打开首页，禁止删除 `sid` 或 `tgInfo`，禁止轮询或改写登录请求。
+3. 服务打开过链接之后，无论成功还是失败，立刻把 `FIRST_RUN_LOGIN` 改回 `False`，并且不要为了改这个开关再重启。`RuntimeMaxSec=43200` 会在 12 小时后自动拉起进程，开关若仍为 `True`，会再次打开同一条链接。
+
 ## Development commands
 
 ### Environment setup
@@ -24,15 +32,7 @@ uv run python gmgn_twitter_monitor.py
 ```
 
 ### First-login bootstrap
-For a fresh server, set `gmgn_twitter_monitor/config.py`:
-- `FIRST_RUN_LOGIN = True`
-- `AUTH_URL = ...` with a valid GMGN login URL
-
-Then run:
-```bash
-uv run python -m gmgn_twitter_monitor
-```
-After browser state is written into `browser_data/`, switch `FIRST_RUN_LOGIN` back to `False`.
+Follow `docs/gmgn_auth_refresh.md`. Set `FIRST_RUN_LOGIN = True` and `AUTH_URL` in `gmgn_twitter_monitor/config.py`, then let the monitor process open that URL once and wait 8 seconds. Do not open the URL yourself. After the attempt, set `FIRST_RUN_LOGIN` back to `False` without a second restart.
 
 ### External runtime dependency
 This project expects a local SOCKS5 proxy at `socks5://127.0.0.1:40000` (`gmgn_twitter_monitor/config.py`). The deployment guide documents Cloudflare WARP setup for this.

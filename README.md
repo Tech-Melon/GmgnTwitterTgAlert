@@ -20,7 +20,7 @@
 在开始部署之前，你需要了解 GMGN 的底层授权机制：
 
 - **GMGN 官网**: [https://gmgn.ai/r/1RFSf1fc?chain=bsc](https://gmgn.ai/r/1RFSf1fc?chain=bsc)
-- **获取授权链接**: 首次使用时，你需要在 Telegram 中找到 GMGN Bot 提供的专属登录/授权链接（右键复制链接），并将其填入到本项目的配置文件 `config.py` 中的 `AUTH_URL` 里（详见下文第 5 步）。
+- **获取授权链接**: 在 Telegram 的 GMGN Bot 里复制专属登录链接，填入 `gmgn_twitter_monitor/config.py` 的 `AUTH_URL`（详见下文第 5 步，以及 `docs/gmgn_auth_refresh.md`）。不要自己打开这条链接，把它交给监控进程打开一次即可。链接失效后的更新也走同一份流程。
 - **⚠️ 账号风控注意**: 强烈建议使用一个 **空 TG / 小号** 来扫码授权隔离风险。但请注意 GMGN 官方规则：对于没有任何交易量的纯空号，GMGN 会限制其关注小众博主（需要有交易量才能解锁）。相关限制规则请自行了解。
 - **📹 推特演示说明**: [点此查看视频说明演示](https://x.com/0xTechMelon/status/2049114161498726883?s=20)
 
@@ -280,7 +280,9 @@ uv run python -m gmgn_twitter_monitor
 > 兼容方式仍然保留：如果你已有旧脚本依赖，也可以继续执行 `uv run python gmgn_twitter_monitor.py`。
 
 **【重要】**
-一旦第一次看到日志输出获取成功，为了加速以后重启的流程，建议你回去把 `gmgn_twitter_monitor/config.py` 里的 `FIRST_RUN_LOGIN` 重新改回 `False`。只要 `browser_data` 文件夹不被删，服务器就可以在接下来的很长一段时间内复用该状态免密直接连接。
+日志出现授权页加载完成并进入监听后，立刻把 `FIRST_RUN_LOGIN` 改回 `False`，不要为了改这个开关再重启。只要 `browser_data` 还在，之后的启动会复用登录态。
+
+登录函数只允许打开 `AUTH_URL` 并等待 8 秒。禁止先打开首页、禁止删除 `sid` / `tgInfo`、禁止用 curl 或浏览器提前访问授权链接。失效后的完整步骤见 `docs/gmgn_auth_refresh.md`。
 
 ### 6. systemd 服务自动守护
 
