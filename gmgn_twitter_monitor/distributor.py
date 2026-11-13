@@ -6,10 +6,12 @@ import html
 import json
 import os
 import re
+import tempfile
 import time
 from contextlib import suppress
 from datetime import datetime, timezone, timedelta
 from typing import Set
+from urllib.parse import urlparse
 
 import aiohttp
 import websockets
@@ -46,6 +48,14 @@ def _is_instagram_message(message: dict) -> bool:
     author = message.get("author") or {}
     tags = author.get("tags") or []
     return message.get("platform_flag") == 4 and "instagram" in tags
+
+
+def _aggregation_origin(webhook_url: str) -> str:
+    """https://weibo.tech-melon.top/internal/receive_instagram → origin（视频 PUT 不走中继）。"""
+    parsed = urlparse(webhook_url or "")
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}"
+    return ""
 
 
 def _is_binance_square_message(message: dict) -> bool:
@@ -2037,6 +2047,7 @@ class InstagramWebhookDistributor(BaseDistributor):
         self.handles = {h.lower() for h in (handles or []) if h}
         self.notes = {k.lower(): v for k, v in (notes or {}).items()}
         self._session: aiohttp.ClientSession | None = None
+        self._media_session: aiohttp.ClientSession | None = None
         self._queue: asyncio.Queue[tuple[dict, dict, asyncio.Future]] | None = None
         self._worker_task: asyncio.Task | None = None
 
@@ -2045,6 +2056,9 @@ class InstagramWebhookDistributor(BaseDistributor):
             logger.info("📸 Instagram Webhook 分发器未配置 URL，已跳过启动")
             return
         self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10))
+        self._media_session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=180)
+        )
         self._queue = asyncio.Queue()
         self._worker_task = asyncio.create_task(self._run_worker())
         handle_desc = ", ".join(sorted(self.handles)) if self.handles else "全部"
@@ -2053,14 +2067,16 @@ class InstagramWebhookDistributor(BaseDistributor):
     async def stop(self):
         if self._queue:
             with suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self._queue.join(), timeout=15)
+                await asyncio.wait_for(self._queue.join(), timeout=60)
         if self._worker_task:
             self._worker_task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._worker_task
         if self._session:
             await self._session.close()
-            logger.info("📸 Instagram Webhook 分发器已关闭")
+        if self._media_session:
+            await self._media_session.close()
+        logger.info("📸 Instagram Webhook 分发器已关闭")
 
     @staticmethod
     def _is_instagram_message(message: dict) -> bool:
@@ -2090,6 +2106,26 @@ class InstagramWebhookDistributor(BaseDistributor):
             ),
             "",
         )
+
+    @staticmethod
+    def _pick_images(media: list[dict], *, has_video: bool, limit: int = 4) -> list[str]:
+        urls: list[str] = []
+        for item in media or []:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").strip()
+            if not url:
+                continue
+            mtype = str(item.get("type") or "").strip().lower()
+            if mtype == "video":
+                continue
+            if has_video and mtype == "thumbnail":
+                continue
+            if url not in urls:
+                urls.append(url)
+            if len(urls) >= limit:
+                break
+        return urls
 
     @staticmethod
     def _build_post_identity(username: str, raw_id: str) -> tuple[str, str]:
@@ -2147,6 +2183,7 @@ class InstagramWebhookDistributor(BaseDistributor):
         avatar_url = author.get("avatar") or ""
         cover_url = self._pick_cover_url(media)
         video_url = self._pick_video_url(media)
+        images = self._pick_images(media, has_video=bool(video_url), limit=4)
         identity_suffix = str(message.get("_instagram_identity_fingerprint") or "")[:8]
         content_text = content.get("text") or ""
 
@@ -2184,6 +2221,7 @@ class InstagramWebhookDistributor(BaseDistributor):
             "content": content_text,
             "cover_url": cover_url,
             "video_url": video_url,
+            "images": images,
             "avatar_url": avatar_url,
             "profile_pic_url": avatar_url,
             "taken_at": timestamp,
@@ -2215,6 +2253,93 @@ class InstagramWebhookDistributor(BaseDistributor):
             payload["ai_result"] = message["ai_result"]
         return payload
 
+    async def _prepare_media(self, payload: dict) -> None:
+        video_url = str(payload.get("video_url") or "").strip()
+        shortcode = str(payload.get("shortcode") or "").strip()
+        if not video_url or not shortcode:
+            return
+        if shortcode.startswith(("avatar_", "bio_")):
+            return
+        play_src = await self._upload_instagram_video(shortcode, video_url)
+        if play_src:
+            payload["play_src"] = play_src
+
+    async def _upload_instagram_video(self, shortcode: str, video_url: str) -> str:
+        if not self._media_session:
+            return ""
+        origin = _aggregation_origin(self.url)
+        put_base = cfg.INSTAGRAM_MEDIA_UPLOAD_URL or (
+            f"{origin}/internal/instagram_media" if origin else ""
+        )
+        if not put_base:
+            logger.warning("📸 Instagram 视频上传未配置 origin，跳过转存")
+            return ""
+        put_url = f"{put_base.rstrip('/')}/{shortcode}"
+        max_bytes = int(
+            getattr(cfg, "INSTAGRAM_MEDIA_MAX_BYTES", 64 * 1024 * 1024)
+            or 64 * 1024 * 1024
+        )
+        timeout = aiohttp.ClientTimeout(total=180)
+        tmp_path = None
+        try:
+            async with self._media_session.get(
+                video_url, timeout=timeout, ssl=self.verify_ssl
+            ) as resp:
+                if resp.status != 200:
+                    logger.warning(
+                        f"📸 Instagram 视频下载 HTTP {resp.status}: {shortcode}"
+                    )
+                    return ""
+                written = 0
+                head = b""
+                fd, tmp_path = tempfile.mkstemp(suffix=".mp4")
+                with os.fdopen(fd, "wb") as fh:
+                    async for chunk in resp.content.iter_chunked(256 * 1024):
+                        written += len(chunk)
+                        if written > max_bytes:
+                            logger.warning(f"📸 Instagram 视频过大，丢弃: {shortcode}")
+                            return ""
+                        if len(head) < 16:
+                            head += chunk[: 16 - len(head)]
+                        fh.write(chunk)
+            if written < 1024 or len(head) < 8 or head[4:8] != b"ftyp":
+                logger.warning(f"📸 Instagram 视频非 MP4，丢弃: {shortcode}")
+                return ""
+            headers = {
+                "Content-Type": "video/mp4",
+                "Content-Length": str(written),
+                "X-Worker-Token": self.worker_token,
+                "X-API-Key": self.worker_token,
+            }
+            with open(tmp_path, "rb") as fh:
+                async with self._media_session.put(
+                    put_url,
+                    data=fh,
+                    headers=headers,
+                    timeout=timeout,
+                    ssl=self.verify_ssl,
+                ) as put_resp:
+                    body_text = await put_resp.text()
+                    if put_resp.status == 200:
+                        play_src = ""
+                        with suppress(Exception):
+                            play_src = (json.loads(body_text) or {}).get("play_src") or ""
+                        play_src = play_src or f"/media/instagram/{shortcode}.mp4"
+                        logger.success(
+                            f"📸 Instagram 视频已转存 {shortcode} ({written / 1024 / 1024:.1f}MB)"
+                        )
+                        return play_src
+                    logger.error(
+                        f"📸 Instagram 视频上传失败 HTTP {put_resp.status}: {body_text[:200]}"
+                    )
+        except Exception as e:
+            logger.error(f"📸 Instagram 视频转存异常 {shortcode}: {e}")
+        finally:
+            if tmp_path:
+                with suppress(OSError):
+                    os.remove(tmp_path)
+        return ""
+
     async def distribute(self, message: dict) -> None:
         if not self.url or not self._session:
             return
@@ -2231,6 +2356,7 @@ class InstagramWebhookDistributor(BaseDistributor):
         }
 
         if not self._queue:
+            await self._prepare_media(payload)
             await self._post_payload(payload, headers)
             return
 
@@ -2252,6 +2378,7 @@ class InstagramWebhookDistributor(BaseDistributor):
         while True:
             payload, headers, future = await self._queue.get()
             try:
+                await self._prepare_media(payload)
                 await self._post_payload(payload, headers)
                 if not future.done():
                     future.set_result(None)

@@ -187,6 +187,11 @@ for item in os.getenv("INSTAGRAM_WEBHOOK_NOTES", "").split(","):
     if handle:
         INSTAGRAM_WEBHOOK_NOTES[handle] = note
 INSTAGRAM_TRANSLATION_ENABLE = os.getenv("INSTAGRAM_TRANSLATION_ENABLE", "False").lower() in ("true", "1", "yes")
+try:
+    INSTAGRAM_MEDIA_MAX_BYTES = int(os.getenv("INSTAGRAM_MEDIA_MAX_BYTES", str(64 * 1024 * 1024)) or 64 * 1024 * 1024)
+except ValueError:
+    INSTAGRAM_MEDIA_MAX_BYTES = 64 * 1024 * 1024
+INSTAGRAM_MEDIA_UPLOAD_URL = os.getenv("INSTAGRAM_MEDIA_UPLOAD_URL", "").rstrip("/")
 
 # ---------- 机器翻译（普通推文直译，无需 API Key）----------
 # 与聚合端油管/Ins 相同：Google → Microsoft → 腾讯交互翻译
