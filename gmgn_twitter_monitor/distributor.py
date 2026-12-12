@@ -203,6 +203,8 @@ class TelegramDistributor(BaseDistributor):
     _TG_GLOBAL_MIN_INTERVAL = 0.05
     _TG_RATE_LIMIT_PADDING = 0.25
     _TG_MAX_ATTEMPTS = 3
+    _TG_UPDATE_MERGE_WAIT = 1.5  # TG_UPDATE 等翻译的时间，到了就合并为单次编辑
+    _TG_SLOW_API_LOG_SECONDS = 1.5  # 单次 TG API 超过该耗时打日志
 
     def __init__(self, bot_token: str, default_channel_id: str, enable_default: bool = False, channel_map: dict[str, str] | None = None, filter_handles: list[str] | None = None, storage=None):
         self.bot_token = bot_token
@@ -545,19 +547,31 @@ class TelegramDistributor(BaseDistributor):
             return 5.0
 
     async def _send_api_once(self, endpoint: str, payload: dict, chat_key: str) -> tuple[int, dict | str | None]:
+        t_wait = time.monotonic()
         await self._wait_tg_chat_slot(chat_key)
         await self._wait_tg_global_slot()
-        async with self._session.post(f"{self.api_base}/{endpoint}", json=payload) as resp:
-            if resp.status == 200:
+        t_req = time.monotonic()
+        status = 0
+        try:
+            async with self._session.post(f"{self.api_base}/{endpoint}", json=payload) as resp:
+                status = resp.status
+                if resp.status == 200:
+                    self._mark_tg_chat_interval(chat_key)
+                    return resp.status, await resp.json()
+                if resp.status == 429:
+                    data = await resp.json()
+                    retry_after = self._parse_retry_after(data)
+                    self._mark_tg_chat_cooldown(chat_key, retry_after)
+                    return resp.status, data
                 self._mark_tg_chat_interval(chat_key)
-                return resp.status, await resp.json()
-            if resp.status == 429:
-                data = await resp.json()
-                retry_after = self._parse_retry_after(data)
-                self._mark_tg_chat_cooldown(chat_key, retry_after)
-                return resp.status, data
-            self._mark_tg_chat_interval(chat_key)
-            return resp.status, await resp.text()
+                return resp.status, await resp.text()
+        finally:
+            t_end = time.monotonic()
+            if t_end - t_wait >= self._TG_SLOW_API_LOG_SECONDS:
+                logger.info(
+                    f"⏱ TG API 慢请求 endpoint={endpoint} chat={chat_key} status={status} "
+                    f"排队={t_req - t_wait:.2f}s 请求={t_end - t_req:.2f}s"
+                )
 
     async def _send_api(self, endpoint: str, payload: dict) -> dict | None:
         """统一调用 TG API，按频道串行限速并内置 429 自动退避。返回响应 dict 或 None。"""
@@ -1084,17 +1098,30 @@ class TelegramDistributor(BaseDistributor):
             updated_footer = self._build_footer(message, handle, action)
             updated_base_text = f"{self._format_message(message)}\n\n{updated_footer}"[:4096]
 
-            refresh_tasks = []
-            for r in push_contexts:
-                refresh_tasks.append(
-                    self._translate_and_edit(
-                        r["msg_id"], r["header_no_text"], updated_footer,
-                        message, {}, r["channel_id"], updated_lpo,
-                        r.get("initial_text"), r.get("link_preview_options")
+            # 先短暂等翻译：通常 1s 内完成，拿到就直接一次编辑成「完整版 + 翻译」，
+            # 省掉「完整版刷新」这次编辑（连续两次编辑同一条消息，第二次常被 TG 拖慢 4~5s）。
+            # 超时（如 AI 分析账号）则退回旧流程：先刷新完整版，再等翻译二次编辑。
+            await asyncio.wait({translate_future}, timeout=self._TG_UPDATE_MERGE_WAIT)
+            merged = False
+            if translate_future.done() and not translate_future.cancelled():
+                early_exc = translate_future.exception()
+                early_result = None if early_exc else translate_future.result()
+                merged = isinstance(early_result, dict) and bool(early_result)
+
+            if not merged:
+                refresh_tasks = []
+                for r in push_contexts:
+                    refresh_tasks.append(
+                        self._translate_and_edit(
+                            r["msg_id"], r["header_no_text"], updated_footer,
+                            message, {}, r["channel_id"], updated_lpo,
+                            r.get("initial_text"), r.get("link_preview_options")
+                        )
                     )
-                )
-            if refresh_tasks:
-                await asyncio.gather(*refresh_tasks, return_exceptions=True)
+                if refresh_tasks:
+                    await asyncio.gather(*refresh_tasks, return_exceptions=True)
+            else:
+                _diag_log(message, "TG_UPDATE 翻译已就绪，合并为单次编辑")
 
             try:
                 translate_result = await translate_future
@@ -1126,7 +1153,9 @@ class TelegramDistributor(BaseDistributor):
                     self._translate_and_edit(
                         r["msg_id"], r["header_no_text"], updated_footer,
                         message, translated_dict, r["channel_id"], updated_lpo,
-                        updated_base_text, updated_lpo
+                        # 合并模式下 TG 上仍是 TG_FAST 快照，需按快照比对是否要编辑
+                        r.get("initial_text") if merged else updated_base_text,
+                        r.get("link_preview_options") if merged else updated_lpo,
                     )
                 )
             if edit_tasks:
