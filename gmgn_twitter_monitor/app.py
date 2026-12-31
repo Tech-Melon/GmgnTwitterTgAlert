@@ -565,11 +565,11 @@ class WSFrameStats:
 # ---------------------------------------------------------------------------
 #  主入口
 # ---------------------------------------------------------------------------
-def _cleanup_orphan_processes(targets: tuple[str, ...] = ("chromium", "Xvfb"), signal_name: str = "TERM") -> None:
+def _cleanup_orphan_processes() -> None:
     """清理上次异常退出遗留的孤儿进程（Xvfb / Chromium）。"""
-    for target in targets:
+    for target in ("chromium", "Xvfb"):
         result = subprocess.run(
-            ["pkill", f"-{signal_name}", "-u", os.environ.get("USER", "ubuntu"), "-f", target],
+            ["pkill", "-u", os.environ.get("USER", "ubuntu"), "-f", target],
             capture_output=True,
             check=False,
         )
@@ -577,33 +577,70 @@ def _cleanup_orphan_processes(targets: tuple[str, ...] = ("chromium", "Xvfb"), s
         logger.info(f"清理孤儿 {target} 进程: {'✅ 已清理' if killed else '⬜ 无残留'}")
 
 
-def _renderer_cpu_ticks() -> dict[int, int]:
-    """读取 Playwright Chromium 渲染进程累计 CPU 节拍（utime + stime）。"""
-    ticks: dict[int, int] = {}
+def _own_descendant_pids() -> set[int]:
+    """本进程的全部后代进程（python → playwright driver → chromium → 渲染进程），不会碰到其它程序的浏览器。"""
+    parent: dict[int, int] = {}
     for proc in Path("/proc").iterdir():
         if not proc.name.isdigit():
             continue
         try:
-            cmdline = (proc / "cmdline").read_bytes()
-            if b"--type=renderer" not in cmdline or b"ms-playwright" not in cmdline:
+            parent[int(proc.name)] = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+    root = os.getpid()
+    result: set[int] = set()
+    for pid in parent:
+        cur = pid
+        while cur in parent and cur > 1:
+            cur = parent[cur]
+            if cur == root:
+                result.add(pid)
+                break
+    return result
+
+
+def _renderer_cpu_ticks() -> dict[int, int]:
+    """读取本进程拉起的 Chromium 渲染进程累计 CPU 节拍（utime + stime）。"""
+    ticks: dict[int, int] = {}
+    for pid in _own_descendant_pids():
+        try:
+            if b"--type=renderer" not in Path(f"/proc/{pid}/cmdline").read_bytes():
                 continue
-            fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
-            ticks[int(proc.name)] = int(fields[11]) + int(fields[12])
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            ticks[pid] = int(fields[11]) + int(fields[12])
         except (OSError, ValueError, IndexError):
             continue
     return ticks
 
 
-async def _sample_renderer_cpu(interval: float = 1.0) -> str:
-    """采样 interval 秒内各渲染进程 CPU 占用，用于卡死时留证。"""
+async def _sample_renderer_cpu(interval: float = 1.0) -> list[tuple[float, int]]:
+    """采样 interval 秒内各渲染进程 CPU 占用，按占用从高到低返回 [(百分比, pid)]。"""
     before = _renderer_cpu_ticks()
     await asyncio.sleep(interval)
     after = _renderer_cpu_ticks()
     hz = os.sysconf("SC_CLK_TCK")
-    usage = sorted(
-        ((after[pid] - before[pid]) / hz / interval * 100, pid) for pid in after if pid in before
+    return sorted(
+        (((after[pid] - before[pid]) / hz / interval * 100, pid) for pid in after if pid in before),
+        reverse=True,
     )
-    return ", ".join(f"pid {pid} {pct:.0f}%" for pct, pid in reversed(usage[-3:])) or "未知"
+
+
+def _format_cpu_usage(usage: list[tuple[float, int]]) -> str:
+    return ", ".join(f"pid {pid} {pct:.0f}%" for pct, pid in usage[:3]) or "未知"
+
+
+def _kill_hung_renderers(usage: list[tuple[float, int]]) -> list[int]:
+    """只 SIGKILL 卡死的渲染进程：对应标签页变为 crash，浏览器主进程与其它标签页不受影响。"""
+    killed: list[int] = []
+    for pct, pid in usage:
+        if pct < config.HUNG_RENDERER_CPU_PERCENT:
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed.append(pid)
+        except ProcessLookupError:
+            continue
+    return killed
 
 
 def _build_distributor_hub(storage: SQLiteStorage | None = None) -> DistributorHub:
@@ -895,9 +932,27 @@ async def main():
                 if _is_gmgn_ws_url(request.url) or _is_gmgn_polling_url(request.url):
                     logger.warning(f"GMGN 上游连接请求失败: {_format_ws_url_for_log(request.url)} | {failure}")
 
-            page.on("websocket", on_web_socket)
-            page.on("response", handle_http_response)
-            page.on("requestfailed", handle_request_failed)
+            def attach_page_handlers(target_page) -> None:
+                target_page.on("websocket", on_web_socket)
+                target_page.on("response", handle_http_response)
+                target_page.on("requestfailed", handle_request_failed)
+                target_page.on("crash", lambda _: logger.error("💥 GMGN 标签页渲染进程崩溃"))
+
+            async def replace_hung_tab(idle: float) -> None:
+                """卡死标签页换新：只杀该标签的渲染进程，开新标签进入监控页，再关旧标签；浏览器不重启。"""
+                usage = await _sample_renderer_cpu()
+                killed = _kill_hung_renderers(usage)
+                logger.critical(
+                    f"🧊 GMGN 标签页卡死: {idle:.0f}秒无 WS 帧，且 {config.PAGE_PROBE_TIMEOUT}秒内无法执行脚本"
+                    f"（渲染进程 CPU: {_format_cpu_usage(usage)}，已结束: {killed or '无'}），换新标签页"
+                )
+                connected_ws.clear()
+                subscribed_ws.clear()
+                started = time.time()
+                await browser.replace_page(attach_page_handlers)
+                logger.success(f"🆕 新标签页已接管监听，用时 {time.time() - started:.1f}s")
+
+            attach_page_handlers(page)
 
             await browser.run_first_login_if_needed()
             await browser.goto_monitor_page()
@@ -921,20 +976,28 @@ async def main():
 
                 # 页面卡死探测：GMGN 页面每 ~5s 发一次 WS 心跳，静默超过 PAGE_STALL_SECONDS 就探测
                 # 渲染进程能否执行脚本。卡死（JS 死循环，CPU 100%）时 reload/goto 只会反复超时，
-                # 直接杀掉 Chromium 并退出进程交给 systemd 重启，约 1 分钟内恢复
+                # 改为只结束该标签的渲染进程并换新标签页，浏览器保持运行；换标签失败才退回整进程重启
                 idle = watchdog.time_since_last_msg()
                 now = time.time()
                 if idle >= config.PAGE_STALL_SECONDS and now - last_probe_at >= config.PAGE_STALL_SECONDS:
                     last_probe_at = now
                     if not await browser.is_responsive(config.PAGE_PROBE_TIMEOUT):
-                        cpu = await _sample_renderer_cpu()
-                        logger.critical(
-                            f"🧊 页面卡死: {idle:.0f}秒无 WS 帧，且 {config.PAGE_PROBE_TIMEOUT}秒内无法执行脚本"
-                            f"（渲染进程 CPU: {cpu}），杀掉 Chromium 并重启进程"
-                        )
-                        _cleanup_orphan_processes(("chromium",), signal_name="KILL")
-                        restart_required = True
-                        break
+                        try:
+                            await replace_hung_tab(idle)
+                            recover_fail_count = 0
+                            watchdog.feed()
+                        except (PlaywrightError, RuntimeError, asyncio.TimeoutError) as e:
+                            recover_fail_count += 1
+                            logger.error(
+                                f"换新标签页失败（连续第 {recover_fail_count}/{config.RECOVER_MAX_FAILURES} 次）: {e}"
+                            )
+                            if recover_fail_count >= config.RECOVER_MAX_FAILURES:
+                                logger.critical("🔁 换新标签页连续失败，退出进程交给 systemd 重启")
+                                restart_required = True
+                                break
+                        last_probe_at = time.time()
+                        unsubscribed_since = None
+                        continue
                     logger.warning(f"⏸ {idle:.0f}秒无 WS 帧，页面仍可执行脚本，交给看门狗处理")
 
                 if watchdog.is_timed_out():

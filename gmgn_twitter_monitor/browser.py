@@ -1,6 +1,7 @@
 import asyncio
 import json
 import re
+from collections.abc import Callable
 from contextlib import suppress
 
 from playwright.async_api import BrowserContext, Page, Playwright
@@ -353,6 +354,44 @@ class BrowserManager:
         await self.page.wait_for_timeout(5000)
         await self.switch_to_mine_tab()
         await self.save_screenshot()
+
+    async def replace_page(self, attach_handlers: Callable[[Page], None]) -> Page:
+        """开新标签页接管监听，再关闭旧标签页；浏览器与持久化上下文始终保持运行。
+
+        顺序固定为「先开新、后关旧」：上下文里永远至少有一个标签页，Chromium 不会因为
+        最后一个窗口关闭而退出。旧标签页的渲染进程应已被调用方结束，这里关闭只是回收标签。
+        """
+        if not self.context:
+            raise RuntimeError("浏览器上下文不存在，无法换标签页")
+        old_page = self.page
+        new_page = await self.context.new_page()
+        self._install_page_console_bridge(new_page)
+        attach_handlers(new_page)
+        self.page = new_page
+        try:
+            await self.goto_monitor_page()
+            await self.handle_popups()
+            await self.switch_to_mine_tab()
+            if not await self.is_responsive(config.PAGE_PROBE_TIMEOUT):
+                raise RuntimeError("新标签页同样无法执行脚本")
+        finally:
+            await self._close_stale_page(old_page)
+        with suppress(PlaywrightError, asyncio.TimeoutError):
+            await asyncio.wait_for(self.save_screenshot(), timeout=10)
+        return new_page
+
+    async def _close_stale_page(self, page: Page | None) -> None:
+        """关闭旧标签页；它是最后一个标签页时不关，避免 Chromium 退出。"""
+        if not page or page is self.page or page.is_closed() or not self.context:
+            return
+        if len(self.context.pages) <= 1:
+            logger.warning("旧标签页是唯一标签页，跳过关闭以保持浏览器运行")
+            return
+        try:
+            await asyncio.wait_for(page.close(run_before_unload=False), timeout=5)
+            logger.info("已关闭卡死的旧标签页")
+        except (PlaywrightError, asyncio.TimeoutError) as e:
+            logger.warning(f"关闭旧标签页失败，保留它不影响新标签页: {e}")
 
     async def is_responsive(self, timeout: float) -> bool:
         """渲染进程能否在 timeout 秒内执行一段最简单的脚本；JS 死循环时会超时。"""
