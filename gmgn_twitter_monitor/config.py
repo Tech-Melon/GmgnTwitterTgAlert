@@ -26,7 +26,7 @@ MONITOR_URL = "https://gmgn.ai/follow?target=xTracker&chain=bsc"
 PROXY_SERVER = "socks5://127.0.0.1:40000"
 WATCHDOG_TIMEOUT = 120
 WATCHDOG_POLL_INTERVAL = 5
-# 页面刷新/导航连续失败多少次后退出进程，交给 systemd 整体重启（渲染进程卡死时 reload 永远超时）
+# 所有监控标签页都失效、且新开标签页连续失败多少次后，退出进程交给 systemd 整体重启（最后兜底）
 RECOVER_MAX_FAILURES = _int_env("RECOVER_MAX_FAILURES", 3)
 # 页面卡死探测：GMGN 页面约每 5 秒发一次 WS 心跳，静默这么多秒就探测渲染进程是否还能执行脚本
 PAGE_STALL_SECONDS = _int_env("PAGE_STALL_SECONDS", 20)
@@ -34,6 +34,8 @@ PAGE_STALL_SECONDS = _int_env("PAGE_STALL_SECONDS", 20)
 PAGE_PROBE_TIMEOUT = _int_env("PAGE_PROBE_TIMEOUT", 5)
 # 卡死时 CPU 占用达到该百分比的渲染进程才会被 SIGKILL（只结束该标签，不动浏览器主进程）
 HUNG_RENDERER_CPU_PERCENT = _int_env("HUNG_RENDERER_CPU_PERCENT", 80)
+# 同时订阅推特频道的热备标签页数量；一个卡死时其它标签页继续收推送，重复推送按内容去重
+MONITOR_TAB_COUNT = max(1, _int_env("MONITOR_TAB_COUNT", 2))
 XVFB_WIDTH = 1920
 XVFB_HEIGHT = 1080
 

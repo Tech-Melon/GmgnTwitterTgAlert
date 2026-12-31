@@ -7,8 +7,7 @@ import os
 import signal
 import subprocess
 import time
-from collections import Counter
-from pathlib import Path
+from collections import Counter, OrderedDict
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
@@ -38,7 +37,7 @@ from .logging_setup import setup_logging
 from .parser import build_standardized_message, extract_triggers_map, parse_socketio_payload
 from .storage import SQLiteStorage
 from .summary_scheduler import DailySummaryScheduler
-from .watchdog import Watchdog
+from .tabs import MonitorTab, format_cpu, kill_pids, renderer_cpu_ticks, sample_renderer_cpu
 
 
 # ---------------------------------------------------------------------------
@@ -577,70 +576,23 @@ def _cleanup_orphan_processes() -> None:
         logger.info(f"清理孤儿 {target} 进程: {'✅ 已清理' if killed else '⬜ 无残留'}")
 
 
-def _own_descendant_pids() -> set[int]:
-    """本进程的全部后代进程（python → playwright driver → chromium → 渲染进程），不会碰到其它程序的浏览器。"""
-    parent: dict[int, int] = {}
-    for proc in Path("/proc").iterdir():
-        if not proc.name.isdigit():
-            continue
-        try:
-            parent[int(proc.name)] = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[1])
-        except (OSError, ValueError, IndexError):
-            continue
-    root = os.getpid()
-    result: set[int] = set()
-    for pid in parent:
-        cur = pid
-        while cur in parent and cur > 1:
-            cur = parent[cur]
-            if cur == root:
-                result.add(pid)
-                break
-    return result
+class CrossTabFrameFilter:
+    """多标签页热备时同一条推送会从每个标签页各收到一次：内容完全相同的只放行最先到达的那份。"""
 
+    def __init__(self, max_size: int = 5000):
+        self._seen: OrderedDict[str, None] = OrderedDict()
+        self._max_size = max_size
 
-def _renderer_cpu_ticks() -> dict[int, int]:
-    """读取本进程拉起的 Chromium 渲染进程累计 CPU 节拍（utime + stime）。"""
-    ticks: dict[int, int] = {}
-    for pid in _own_descendant_pids():
-        try:
-            if b"--type=renderer" not in Path(f"/proc/{pid}/cmdline").read_bytes():
-                continue
-            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-            ticks[pid] = int(fields[11]) + int(fields[12])
-        except (OSError, ValueError, IndexError):
-            continue
-    return ticks
-
-
-async def _sample_renderer_cpu(interval: float = 1.0) -> list[tuple[float, int]]:
-    """采样 interval 秒内各渲染进程 CPU 占用，按占用从高到低返回 [(百分比, pid)]。"""
-    before = _renderer_cpu_ticks()
-    await asyncio.sleep(interval)
-    after = _renderer_cpu_ticks()
-    hz = os.sysconf("SC_CLK_TCK")
-    return sorted(
-        (((after[pid] - before[pid]) / hz / interval * 100, pid) for pid in after if pid in before),
-        reverse=True,
-    )
-
-
-def _format_cpu_usage(usage: list[tuple[float, int]]) -> str:
-    return ", ".join(f"pid {pid} {pct:.0f}%" for pct, pid in usage[:3]) or "未知"
-
-
-def _kill_hung_renderers(usage: list[tuple[float, int]]) -> list[int]:
-    """只 SIGKILL 卡死的渲染进程：对应标签页变为 crash，浏览器主进程与其它标签页不受影响。"""
-    killed: list[int] = []
-    for pct, pid in usage:
-        if pct < config.HUNG_RENDERER_CPU_PERCENT:
-            continue
-        try:
-            os.kill(pid, signal.SIGKILL)
-            killed.append(pid)
-        except ProcessLookupError:
-            continue
-    return killed
+    def claim(self, item: dict) -> bool:
+        key = hashlib.sha1(
+            json.dumps(item, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        if key in self._seen:
+            return False
+        self._seen[key] = None
+        if len(self._seen) > self._max_size:
+            self._seen.popitem(last=False)
+        return True
 
 
 def _build_distributor_hub(storage: SQLiteStorage | None = None) -> DistributorHub:
@@ -732,21 +684,19 @@ async def main():
     loop.add_signal_handler(signal.SIGINT, request_shutdown)
 
     browser = BrowserManager()
-    watchdog = Watchdog(config.WATCHDOG_TIMEOUT)
     storage = SQLiteStorage(config.SUMMARY_DB_PATH)
     hub = _build_distributor_hub(storage)
     summary_scheduler = DailySummaryScheduler(storage, hub)
     deduplicator = MessageDeduplicator(hub.publish, browser.resolve_visible_reference)
-    connected_ws = set()
-    # 页面上已订阅推特频道且仍打开的 WS；为空说明推送不在页面 WS 上（GMGN 改版/降级），心跳再多也收不到推文
-    subscribed_ws = set()
-    unsubscribed_since: float | None = None
-    subscription_recover_count = 0
-    # 页面恢复（刷新/导航）连续失败次数；渲染进程卡死时 reload/goto 只会反复超时，需整进程重启
-    recover_fail_count = 0
+    frame_filter = CrossTabFrameFilter()
+    # 同时订阅推特频道的热备标签页；任何一个收到的推送都会投递，卡死的标签页单独换掉
+    tabs: list[MonitorTab] = []
+    # 待关闭的旧标签页（关闭失败或暂时是唯一标签页时先留在这里，每轮重试，不让它长期占资源）
+    stale_pages: list = []
+    tab_seq = 0
+    open_fail_count = 0
+    next_open_at = 0.0
     restart_required = False
-    last_probe_at = 0.0
-    watchdog_timeout_count = 0
     ignored_ws_log_count = 0
     heartbeat_count = 0
     last_heartbeat_log = 0.0
@@ -759,125 +709,92 @@ async def main():
         await summary_scheduler.start()
 
         async with async_playwright() as playwright:
-            page = await browser.launch(playwright)
+            first_page = await browser.launch(playwright)
 
-            async def try_recover(force_goto: bool, label: str) -> bool:
-                """恢复页面；连续失败达到上限时标记整进程重启并返回 False。"""
-                nonlocal recover_fail_count, restart_required
-                try:
-                    await browser.recover_after_timeout(force_goto=force_goto)
-                except (PlaywrightError, RuntimeError) as e:
-                    recover_fail_count += 1
-                    logger.error(
-                        f"{label}时发生异常（连续第 {recover_fail_count}/"
-                        f"{config.RECOVER_MAX_FAILURES} 次）: {e}"
-                    )
-                    if recover_fail_count >= config.RECOVER_MAX_FAILURES:
-                        logger.critical(
-                            "🔁 页面恢复连续失败，判定浏览器渲染进程卡死，退出进程交给 systemd 重启"
-                        )
-                        restart_required = True
-                        return False
-                    return True
-                recover_fail_count = 0
-                watchdog.feed()
+            def log_heartbeat(text: str, direction: str) -> bool:
+                nonlocal heartbeat_count, last_heartbeat_log, raw_heartbeat_log_count
+                if not _is_heartbeat_text(text):
+                    return False
+                heartbeat_count += 1
+                frame_stats.record(direction, text, "heartbeat")
+                now = time.time()
+                if (
+                    raw_heartbeat_log_count < 4
+                    or now - last_heartbeat_log >= max(1, config.GMGN_HEARTBEAT_LOG_INTERVAL)
+                ):
+                    raw_heartbeat_log_count += 1
+                    last_heartbeat_log = now
+                    logger.info(f"💓 GMGN WS 心跳包 #{heartbeat_count} {direction}: {_format_ws_frame_preview(text)}")
                 return True
 
-            def feed_upstream_activity(reason: str) -> None:
-                nonlocal watchdog_timeout_count
-                watchdog.feed()
-                watchdog_timeout_count = 0
+            def dispatch_items(tab: MonitorTab, parsed: dict, source: str) -> None:
+                # 热备标签页会各收到一份相同推送：只放行最先到达的那份，后续流程与单标签页完全一致
+                fresh = [item for item in parsed["data"] if isinstance(item, dict) and frame_filter.claim(item)]
+                if not fresh:
+                    return
+                for item in fresh:
+                    deduplicator.process(item)
+                view = {**parsed, "data": fresh}
+                logger.info(
+                    f"📦 原始解析消息{source}[{tab.name}]: {json.dumps(view, ensure_ascii=False)}"
+                    f"{_format_delay_info(view)}"
+                )
+                triggers_map = extract_triggers_map(fresh)
+                if triggers_map:
+                    logger.info(f"🎯 动作提取简报{source}: {triggers_map}")
 
-            def handle_ws_activity_frame(text: str, direction: str) -> bool:
-                nonlocal heartbeat_count, last_heartbeat_log, raw_heartbeat_log_count
-                feed_upstream_activity(f"ws_{direction}")
-                if _is_heartbeat_text(text):
-                    heartbeat_count += 1
-                    frame_stats.record(direction, text, "heartbeat")
-                    now = time.time()
-                    if (
-                        raw_heartbeat_log_count < 4
-                        or now - last_heartbeat_log >= max(1, config.GMGN_HEARTBEAT_LOG_INTERVAL)
-                    ):
-                        raw_heartbeat_log_count += 1
-                        last_heartbeat_log = now
-                        preview = _format_ws_frame_preview(text)
-                        logger.info(
-                            f"💓 GMGN WS 心跳包 #{heartbeat_count} {direction}: {preview}"
-                        )
-                    return True
-                return False
-
-            def handle_ws_sent_frame(ws, frame_data):
+            def handle_ws_sent_frame(tab: MonitorTab, ws, frame_data) -> None:
                 text = _decode_ws_frame_text(frame_data)
+                tab.feed()
                 if config.GMGN_TARGET_CHANNEL in text:
                     # 页面在这条连接上订阅/退订推特频道，供订阅看门狗判断推送是否还在页面 WS 上
                     if '"unsubscribe"' in text.replace(" ", ""):
-                        subscribed_ws.discard(ws)
-                    elif ws not in subscribed_ws:
-                        subscribed_ws.add(ws)
+                        tab.subscribed_ws.discard(ws)
+                    elif ws not in tab.subscribed_ws:
+                        tab.subscribed_ws.add(ws)
                         logger.success(
-                            f"📡 推特频道已在页面 WS 订阅: {_format_ws_url_for_log(ws.url)} "
-                            f"(订阅连接数: {len(subscribed_ws)})"
+                            f"📡 [{tab.name}] 推特频道已在页面 WS 订阅: {_format_ws_url_for_log(ws.url)} "
+                            f"(订阅连接数: {len(tab.subscribed_ws)})"
                         )
-                    feed_upstream_activity("ws_sent")
                     frame_stats.record("sent", text, "target")
                     return
-                if handle_ws_activity_frame(text, "sent"):
-                    return
-                frame_stats.record("sent", text, "skipped")
+                if not log_heartbeat(text, "sent"):
+                    frame_stats.record("sent", text, "skipped")
 
-            def handle_target_frame(text: str) -> None:
-                try:
-                    parsed = parse_socketio_payload(text)
-                    if not parsed:
-                        return
-
-                    # 先投递再写日志，日志落盘不占推送时间
-                    for item in parsed["data"]:
-                        deduplicator.process(item)
-
-                    delay_info = _format_delay_info(parsed)
-                    logger.info(f"📦 原始解析消息: {json.dumps(parsed, ensure_ascii=False)}{delay_info}")
-                    triggers_map = extract_triggers_map(parsed["data"])
-                    if triggers_map:
-                        logger.info(f"🎯 动作提取简报: {triggers_map}")
-                except Exception as e:
-                    logger.error(f"❌ 处理 WS 数据时发生错误: {e}")
-
-            def handle_ws_frame(frame_data):
+            def handle_ws_frame(tab: MonitorTab, frame_data) -> None:
                 text = _decode_ws_frame_text(frame_data)
+                tab.feed()
                 # 推特帧优先：只做一次子串判断就进入解析，其它频道帧不影响它
                 if config.GMGN_TARGET_CHANNEL in text:
-                    feed_upstream_activity("ws_message")
-                    handle_target_frame(text)
+                    try:
+                        parsed = parse_socketio_payload(text)
+                        if parsed:
+                            dispatch_items(tab, parsed, "")
+                    except Exception as e:
+                        logger.error(f"❌ 处理 WS 数据时发生错误: {e}")
                     frame_stats.record("received", text, "target")
                     return
-                if handle_ws_activity_frame(text, "received"):
-                    return
-                feed_upstream_activity("ws_message")
-                frame_stats.record("received", text, "skipped")
+                if not log_heartbeat(text, "received"):
+                    frame_stats.record("received", text, "skipped")
 
-            def handle_ws_close(ws):
-                connected_ws.discard(ws)
-                subscribed_ws.discard(ws)
+            def handle_ws_close(tab: MonitorTab, ws) -> None:
+                tab.connected_ws.discard(ws)
+                tab.subscribed_ws.discard(ws)
 
-            def on_web_socket(ws):
-                nonlocal ignored_ws_log_count, watchdog_timeout_count
+            def on_web_socket(tab: MonitorTab, ws) -> None:
+                nonlocal ignored_ws_log_count
                 if _is_gmgn_ws_url(ws.url):
-                    connected_ws.add(ws)
-                    logger.success(f"[WS 建立连接] 监听中... {_format_ws_url_for_log(ws.url)}")
-
-                    watchdog_timeout_count = 0
-                    feed_upstream_activity("ws_connected")
-                    ws.on("framesent", lambda frame: handle_ws_sent_frame(ws, frame))
-                    ws.on("framereceived", lambda frame: handle_ws_frame(frame))
-                    ws.on("close", lambda _: handle_ws_close(ws))
+                    tab.connected_ws.add(ws)
+                    tab.feed()
+                    logger.success(f"[WS 建立连接][{tab.name}] 监听中... {_format_ws_url_for_log(ws.url)}")
+                    ws.on("framesent", lambda frame: handle_ws_sent_frame(tab, ws, frame))
+                    ws.on("framereceived", lambda frame: handle_ws_frame(tab, frame))
+                    ws.on("close", lambda _: handle_ws_close(tab, ws))
                 elif "gmgn.ai" in ws.url and ignored_ws_log_count < 5:
                     ignored_ws_log_count += 1
                     logger.debug(f"忽略非监控 WS: {_format_ws_url_for_log(ws.url)}")
 
-            async def handle_http_response(response):
+            async def handle_http_response(tab: MonitorTab, response) -> None:
                 """拦截 Socket.io HTTP 降级轮询响应，防止 WS 重连间隙漏消息。"""
                 try:
                     if not _is_gmgn_polling_url(response.url):
@@ -886,7 +803,7 @@ async def main():
                         logger.warning(f"GMGN Polling 响应异常 [{response.status}]: {response.url}")
                         return
 
-                    feed_upstream_activity("polling_response")
+                    tab.feed()
                     text = await response.text()
                     if '42["message"' not in text:
                         return
@@ -906,139 +823,198 @@ async def main():
                         if msg_end > len(text):
                             break
                         msg_content = text[msg_start:msg_end]
-
                         if msg_content.startswith('42'):
-                            # 复用 parse_socketio_payload，确保与 WS 通道完全一致的
-                            # 频道过滤 (twitter_user_monitor_basic) + 字符串反序列化
                             parsed = parse_socketio_payload(msg_content)
                             if parsed:
-                                feed_upstream_activity("polling_message")
-                                delay_info = _format_delay_info(parsed)
-                                logger.info(f"📦 原始解析消息(Polling): {json.dumps(parsed, ensure_ascii=False)}{delay_info}")
-                                triggers_map = extract_triggers_map(parsed["data"])
-                                for item in parsed["data"]:
-                                    deduplicator.process(item)
-                                if triggers_map:
-                                    logger.info(f"🎯 动作提取简报(Polling): {triggers_map}")
-
+                                dispatch_items(tab, parsed, "(Polling)")
                         idx = msg_end
                 except Exception as e:
                     logger.debug(f"Polling 响应解析跳过: {e}")
 
-            def handle_request_failed(request):
+            def handle_request_failed(request) -> None:
                 if "gmgn.ai" not in request.url:
                     return
                 failure = request.failure or "unknown"
                 if _is_gmgn_ws_url(request.url) or _is_gmgn_polling_url(request.url):
                     logger.warning(f"GMGN 上游连接请求失败: {_format_ws_url_for_log(request.url)} | {failure}")
 
-            def attach_page_handlers(target_page) -> None:
-                target_page.on("websocket", on_web_socket)
-                target_page.on("response", handle_http_response)
-                target_page.on("requestfailed", handle_request_failed)
-                target_page.on("crash", lambda _: logger.error("💥 GMGN 标签页渲染进程崩溃"))
+            def attach_page_handlers(tab: MonitorTab) -> None:
+                async def on_response(response) -> None:
+                    await handle_http_response(tab, response)
 
-            async def replace_hung_tab(idle: float) -> None:
-                """卡死标签页换新：只杀该标签的渲染进程，开新标签进入监控页，再关旧标签；浏览器不重启。"""
-                usage = await _sample_renderer_cpu()
-                killed = _kill_hung_renderers(usage)
-                logger.critical(
-                    f"🧊 GMGN 标签页卡死: {idle:.0f}秒无 WS 帧，且 {config.PAGE_PROBE_TIMEOUT}秒内无法执行脚本"
-                    f"（渲染进程 CPU: {_format_cpu_usage(usage)}，已结束: {killed or '无'}），换新标签页"
-                )
-                connected_ws.clear()
-                subscribed_ws.clear()
+                tab.page.on("websocket", lambda ws: on_web_socket(tab, ws))
+                tab.page.on("response", on_response)
+                tab.page.on("requestfailed", handle_request_failed)
+                tab.page.on("crash", lambda _: logger.error(f"💥 [{tab.name}] 标签页渲染进程崩溃"))
+
+            def sync_primary_page() -> None:
+                # DOM 引用兜底等单页操作使用第一个健康标签页
+                if tabs:
+                    browser.page = tabs[0].page
+
+            async def close_or_defer(page) -> None:
+                if not await browser.close_page(page):
+                    stale_pages.append(page)
+
+            async def open_tab(page=None, before: set[int] | None = None) -> MonitorTab:
+                """开一个监控标签页并进入「我的」推特监控；记录它新拉起的渲染进程，预挂调试会话。
+
+                before 为开标签前已存在的渲染进程；浏览器启动时自带的第一个标签页传空集合，
+                否则它自己的渲染进程会被当成「已存在」而漏记。
+                """
+                nonlocal tab_seq
+                tab_seq += 1
+                before = set(renderer_cpu_ticks()) if before is None else before
+                page = page or await browser.open_page()
+                tab = MonitorTab(name=f"T{tab_seq}", page=page)
+                attach_page_handlers(tab)
                 started = time.time()
-                await browser.replace_page(attach_page_handlers)
-                logger.success(f"🆕 新标签页已接管监听，用时 {time.time() - started:.1f}s")
+                try:
+                    await browser.goto_monitor_page(page)
+                    await browser.handle_popups(page)
+                    await browser.switch_to_mine_tab(page)
+                except (PlaywrightError, RuntimeError):
+                    await close_or_defer(page)
+                    raise
+                tab.renderer_pids = set(renderer_cpu_ticks()) - before
+                await tab.attach_debugger(browser.context)
+                tab.feed()
+                tabs.append(tab)
+                sync_primary_page()
+                logger.success(
+                    f"🆕 [{tab.name}] 监控标签页就绪，用时 {time.time() - started:.1f}s，"
+                    f"渲染进程 {sorted(tab.renderer_pids) or '未识别'}，当前热备 {len(tabs)}/{config.MONITOR_TAB_COUNT}"
+                )
+                return tab
 
-            attach_page_handlers(page)
+            async def retire_tab(tab: MonitorTab, reason: str) -> None:
+                """把标签页移出热备并关闭；补位由主循环负责。"""
+                if tab in tabs:
+                    tabs.remove(tab)
+                sync_primary_page()
+                logger.warning(f"🗑 [{tab.name}] 移出热备并关闭: {reason}（剩余 {len(tabs)} 个）")
+                await close_or_defer(tab.page)
+
+            async def handle_hung_tab(tab: MonitorTab, idle: float) -> None:
+                """标签页卡死：采样 CPU → 抓 JS 调用栈留证 → 只结束它自己的渲染进程 → 关闭该标签页。
+
+                必须先采样再抓栈：抓栈会让 V8 暂停，之后卡死进程的 CPU 会降到 0，就认不出来了。
+                """
+                usage = await sample_renderer_cpu()
+                stack = await tab.capture_stack()
+                hot = {pid for pid in tab.renderer_pids if usage.get(pid, 0) >= config.HUNG_RENDERER_CPU_PERCENT}
+                if not hot:
+                    # 渲染进程未识别到时，只考虑不属于其它标签页的高占用进程
+                    others = set().union(*(t.renderer_pids for t in tabs if t is not tab))
+                    hot = {
+                        pid for pid, pct in usage.items()
+                        if pct >= config.HUNG_RENDERER_CPU_PERCENT and pid not in others
+                    }
+                killed = kill_pids(hot)
+                logger.critical(
+                    f"🧊 [{tab.name}] 标签页卡死: {idle:.0f}秒无 WS 帧，且 {config.PAGE_PROBE_TIMEOUT}秒内无法执行脚本"
+                    f"（渲染进程 CPU: {format_cpu(usage)}，已结束: {killed or '无'}）"
+                )
+                if stack:
+                    logger.critical(f"🧊 [{tab.name}] 卡死时 JS 调用栈:\n    " + "\n    ".join(stack))
+                await retire_tab(tab, "卡死")
+
+            async def recover_tab(tab: MonitorTab, force_goto: bool, label: str) -> None:
+                try:
+                    await browser.recover_after_timeout(force_goto=force_goto, page=tab.page)
+                    tab.touch()
+                except (PlaywrightError, RuntimeError) as e:
+                    logger.error(f"[{tab.name}] {label}失败: {e}")
+                    await retire_tab(tab, f"{label}失败")
+
+            async def check_tab(tab: MonitorTab) -> None:
+                now = time.time()
+                idle = tab.idle_seconds()
+                # 卡死探测：GMGN 页面约每 5s 发一次 WS 心跳，静默超过 PAGE_STALL_SECONDS 就探测能否执行脚本
+                if idle >= config.PAGE_STALL_SECONDS and now - tab.last_probe_at >= config.PAGE_STALL_SECONDS:
+                    tab.last_probe_at = now
+                    if not await browser.is_responsive(config.PAGE_PROBE_TIMEOUT, tab.page):
+                        await handle_hung_tab(tab, idle)
+                        return
+                    logger.warning(f"⏸ [{tab.name}] {idle:.0f}秒无 WS 帧，页面仍可执行脚本，交给看门狗处理")
+
+                # 看门狗：页面能执行脚本但长时间无 WS 活动（连接断了），刷新/重新导航
+                if idle > config.WATCHDOG_TIMEOUT:
+                    tab.watchdog_timeout_count += 1
+                    force_goto = not tab.connected_ws or tab.watchdog_timeout_count >= 3
+                    logger.warning(
+                        f"⚠️ [{tab.name}] 看门狗警报: {idle:.0f}秒内未收到上游 WS/Polling 活动，"
+                        f"当前连接数: {len(tab.connected_ws)}，{'完整导航' if force_goto else '普通刷新'}"
+                    )
+                    await recover_tab(tab, force_goto, "刷新重连")
+                    tab.unsubscribed_since = None
+                    return
+
+                # 订阅看门狗：心跳正常但页面 WS 上没有推特订阅时（GMGN 改版/降级到 Worker），
+                # 超过宽限期就重新导航；连续失败时宽限期翻倍（上限 32 倍），避免频繁刷页面
+                grace = config.GMGN_SUBSCRIPTION_GRACE_SECONDS * (2 ** min(tab.subscription_recover_count, 5))
+                if tab.subscribed_ws:
+                    tab.unsubscribed_since = None
+                    tab.subscription_recover_count = 0
+                elif tab.unsubscribed_since is None:
+                    tab.unsubscribed_since = now
+                elif now - tab.unsubscribed_since >= grace:
+                    tab.subscription_recover_count += 1
+                    logger.warning(
+                        f"⚠️ [{tab.name}] 订阅看门狗警报: {now - tab.unsubscribed_since:.0f}秒内页面 WS 上没有 "
+                        f"{config.GMGN_TARGET_CHANNEL} 订阅（第 {tab.subscription_recover_count} 次），执行完整导航"
+                    )
+                    await recover_tab(tab, True, "订阅看门狗恢复")
+                    tab.unsubscribed_since = time.time()
+
+            async def fill_tabs() -> bool:
+                """补足热备标签页；全部标签页都开不起来且连续失败达到上限时返回 False（整进程重启）。"""
+                nonlocal open_fail_count, next_open_at
+                while len(tabs) < config.MONITOR_TAB_COUNT and time.time() >= next_open_at:
+                    try:
+                        await open_tab()
+                        open_fail_count = 0
+                    except (PlaywrightError, RuntimeError) as e:
+                        open_fail_count += 1
+                        next_open_at = time.time() + min(300, 15 * 2 ** (open_fail_count - 1))
+                        logger.error(
+                            f"新开监控标签页失败（连续第 {open_fail_count} 次，"
+                            f"{next_open_at - time.time():.0f}秒后重试）: {e}"
+                        )
+                        if not tabs and open_fail_count >= config.RECOVER_MAX_FAILURES:
+                            return False
+                        break
+                return True
 
             await browser.run_first_login_if_needed()
-            await browser.goto_monitor_page()
-            await browser.handle_popups()
-            await browser.switch_to_mine_tab()
+            await open_tab(first_page, before=set())
             await browser.save_screenshot()
+            if not await fill_tabs():
+                restart_required = True
 
             logger.success(
-                f"进入挂机监听模式... (已配置 {config.WATCHDOG_TIMEOUT}s 看门狗，按 Ctrl+C 终止)"
+                f"进入挂机监听模式... (热备标签页 {len(tabs)}/{config.MONITOR_TAB_COUNT}，"
+                f"{config.WATCHDOG_TIMEOUT}s 看门狗，按 Ctrl+C 终止)"
             )
 
-            while not shutdown_event.is_set():
+            while not shutdown_event.is_set() and not restart_required:
                 try:
-                    await asyncio.wait_for(
-                        shutdown_event.wait(),
-                        timeout=config.WATCHDOG_POLL_INTERVAL,
-                    )
+                    await asyncio.wait_for(shutdown_event.wait(), timeout=config.WATCHDOG_POLL_INTERVAL)
                     break
                 except asyncio.TimeoutError:
                     pass
 
-                # 页面卡死探测：GMGN 页面每 ~5s 发一次 WS 心跳，静默超过 PAGE_STALL_SECONDS 就探测
-                # 渲染进程能否执行脚本。卡死（JS 死循环，CPU 100%）时 reload/goto 只会反复超时，
-                # 改为只结束该标签的渲染进程并换新标签页，浏览器保持运行；换标签失败才退回整进程重启
-                idle = watchdog.time_since_last_msg()
-                now = time.time()
-                if idle >= config.PAGE_STALL_SECONDS and now - last_probe_at >= config.PAGE_STALL_SECONDS:
-                    last_probe_at = now
-                    if not await browser.is_responsive(config.PAGE_PROBE_TIMEOUT):
-                        try:
-                            await replace_hung_tab(idle)
-                            recover_fail_count = 0
-                            watchdog.feed()
-                        except (PlaywrightError, RuntimeError, asyncio.TimeoutError) as e:
-                            recover_fail_count += 1
-                            logger.error(
-                                f"换新标签页失败（连续第 {recover_fail_count}/{config.RECOVER_MAX_FAILURES} 次）: {e}"
-                            )
-                            if recover_fail_count >= config.RECOVER_MAX_FAILURES:
-                                logger.critical("🔁 换新标签页连续失败，退出进程交给 systemd 重启")
-                                restart_required = True
-                                break
-                        last_probe_at = time.time()
-                        unsubscribed_since = None
-                        continue
-                    logger.warning(f"⏸ {idle:.0f}秒无 WS 帧，页面仍可执行脚本，交给看门狗处理")
+                for page in stale_pages.copy():
+                    if await browser.close_page(page):
+                        stale_pages.remove(page)
+                        logger.info("已关闭之前未能关闭的旧标签页")
 
-                if watchdog.is_timed_out():
-                    time_since_last_msg = watchdog.time_since_last_msg()
-                    watchdog_timeout_count += 1
-                    if connected_ws:
-                        logger.warning(
-                            f"⚠️ 看门狗警报: {time_since_last_msg:.0f}秒内未收到上游 WS/Polling 活动，"
-                            f"当前连接数: {len(connected_ws)}"
-                        )
-                    else:
-                        logger.warning(
-                            f"⚠️ 看门狗警报: {time_since_last_msg:.0f}秒内未建立上游 WS/Polling 连接"
-                        )
-                    force_goto = not connected_ws or watchdog_timeout_count >= 3
-                    logger.info(f"尝试恢复网页结构... ({'完整导航' if force_goto else '普通刷新'})")
-                    if not await try_recover(force_goto, "刷新重连"):
-                        break
-                    unsubscribed_since = None
-                    continue
+                for tab in tabs.copy():
+                    await check_tab(tab)
 
-                # 订阅看门狗：心跳正常但页面 WS 上没有推特订阅时（GMGN 改版/降级到 Worker），
-                # 普通看门狗不会触发，这里超过宽限期就整页重新导航
-                # 连续恢复失败时宽限期翻倍（上限 32 倍），避免 GMGN 彻底改版时频繁刷页面
-                now = time.time()
-                grace = config.GMGN_SUBSCRIPTION_GRACE_SECONDS * (2 ** min(subscription_recover_count, 5))
-                if subscribed_ws:
-                    unsubscribed_since = None
-                    subscription_recover_count = 0
-                elif unsubscribed_since is None:
-                    unsubscribed_since = now
-                elif now - unsubscribed_since >= grace:
-                    subscription_recover_count += 1
-                    logger.warning(
-                        f"⚠️ 订阅看门狗警报: {now - unsubscribed_since:.0f}秒内页面 WS 上没有 "
-                        f"{config.GMGN_TARGET_CHANNEL} 订阅（当前连接数: {len(connected_ws)}，"
-                        f"第 {subscription_recover_count} 次），执行完整导航"
-                    )
-                    if not await try_recover(True, "订阅看门狗恢复"):
-                        break
-                    unsubscribed_since = time.time()
+                if not await fill_tabs():
+                    logger.critical("🔁 监控标签页全部失效且新开连续失败，退出进程交给 systemd 重启")
+                    restart_required = True
     except Exception as e:
         if shutdown_event.is_set() and "Target page, context or browser has been closed" in str(e):
             logger.info("停止期间浏览器上下文已关闭，忽略 Playwright 关闭信号。")
