@@ -26,6 +26,8 @@ MONITOR_URL = "https://gmgn.ai/follow?target=xTracker&chain=bsc"
 PROXY_SERVER = "socks5://127.0.0.1:40000"
 WATCHDOG_TIMEOUT = 120
 WATCHDOG_POLL_INTERVAL = 5
+# 页面刷新/导航连续失败多少次后退出进程，交给 systemd 整体重启（渲染进程卡死时 reload 永远超时）
+RECOVER_MAX_FAILURES = _int_env("RECOVER_MAX_FAILURES", 3)
 XVFB_WIDTH = 1920
 XVFB_HEIGHT = 1080
 
@@ -40,6 +42,12 @@ GMGN_BLOCK_WS_SUBSCRIBE_CHANNELS = [
 GMGN_WS_FRAME_STATS_INTERVAL = _int_env("GMGN_WS_FRAME_STATS_INTERVAL", 600)
 GMGN_HEARTBEAT_LOG_INTERVAL = _int_env("GMGN_HEARTBEAT_LOG_INTERVAL", 600)
 GMGN_TARGET_CHANNEL = os.getenv("GMGN_TARGET_CHANNEL", "twitter_user_monitor_basic")
+# GMGN 2026-12 起默认把推特/钱包推送放进 domain SharedWorker（x-monitor-service / user-service），
+# Playwright 的 page.on("websocket") 看不到 Worker 里的连接，只剩心跳。打开 GMGN 自带的
+# KEY_PUBLIC_SERVICE_WORKER_DISABLED 开关后，推特推送回到页面主线程 v2/ws，原解析逻辑不变。
+GMGN_DISABLE_DOMAIN_WORKERS = os.getenv("GMGN_DISABLE_DOMAIN_WORKERS", "True").lower() in ("true", "1", "yes")
+# 页面 WS 上连续多少秒没有推特频道订阅就整页重新导航（心跳正常也触发；连续失败时翻倍退避）
+GMGN_SUBSCRIPTION_GRACE_SECONDS = _int_env("GMGN_SUBSCRIPTION_GRACE_SECONDS", 90)
 DIAG_HANDLES = {
     h.strip().lower()
     for h in os.getenv("DIAG_HANDLES", "heyibinance,heyi,cz_binance,cz,elonmusk").split(",")

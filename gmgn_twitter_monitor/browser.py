@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 from contextlib import suppress
@@ -26,6 +27,7 @@ class BrowserManager:
                 "--start-maximized",
             ],
         )
+        await self._install_domain_worker_switch()
         await self._install_ws_subscription_filter()
         restored_pages = list(self.context.pages)
         self.page = await self.context.new_page()
@@ -43,6 +45,36 @@ class BrowserManager:
                 "使用已注入脚本的新页面"
             )
         return self.page
+
+    async def _install_domain_worker_switch(self) -> None:
+        """在 GMGN 脚本运行前写入它自带的 domain Worker 开关。
+
+        开启时推特推送走页面主线程 v2/ws，page.on("websocket") 才能收到；
+        关闭配置时移除该键，恢复 GMGN 默认的 SharedWorker 模式。
+        """
+        if not self.context:
+            return
+
+        action = (
+            'localStorage.setItem("KEY_PUBLIC_SERVICE_WORKER_DISABLED", "true");'
+            if config.GMGN_DISABLE_DOMAIN_WORKERS
+            else 'localStorage.removeItem("KEY_PUBLIC_SERVICE_WORKER_DISABLED");'
+        )
+        script = f"""
+(() => {{
+  if (!/(^|\\.)gmgn\\.ai$/.test(location.hostname)) return;
+  try {{
+    {action}
+  }} catch (error) {{
+    // localStorage 不可用时保持页面原样
+  }}
+}})();
+"""
+        await self.context.add_init_script(script)
+        if config.GMGN_DISABLE_DOMAIN_WORKERS:
+            logger.success("已关闭 GMGN domain SharedWorker，推特推送改走页面主线程 WS")
+        else:
+            logger.info("保持 GMGN domain SharedWorker 默认模式（GMGN_DISABLE_DOMAIN_WORKERS=False）")
 
     async def _install_ws_subscription_filter(self) -> None:
         if not self.context or not config.GMGN_BLOCK_WS_SUBSCRIBE_CHANNELS:
@@ -323,5 +355,6 @@ class BrowserManager:
 
     async def close(self):
         if self.context:
+            # 渲染进程卡死时 close 可能一直挂起；限时后放弃，下次启动会清理残留 Chromium
             with suppress(Exception):
-                await self.context.close()
+                await asyncio.wait_for(self.context.close(), timeout=15)

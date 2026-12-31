@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
 from loguru import logger
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import async_playwright
 
 try:
@@ -449,11 +450,16 @@ def _decode_ws_frame_text(frame_data: Any) -> str:
     return frame_data if isinstance(frame_data, str) else str(frame_data)
 
 
+_HEARTBEAT_MAX_LEN = 256  # 心跳帧约 70~90 字节；更长的帧不做 JSON 解析，避免行情帧拖慢回调
+
+
 def _is_heartbeat_text(text: str) -> bool:
     if not text:
         return False
     if text in {"2", "3", "2probe", "3probe"}:
         return True
+    if len(text) > _HEARTBEAT_MAX_LEN or "heartbeat" not in text:
+        return False
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError:
@@ -664,6 +670,13 @@ async def main():
     summary_scheduler = DailySummaryScheduler(storage, hub)
     deduplicator = MessageDeduplicator(hub.publish, browser.resolve_visible_reference)
     connected_ws = set()
+    # 页面上已订阅推特频道且仍打开的 WS；为空说明推送不在页面 WS 上（GMGN 改版/降级），心跳再多也收不到推文
+    subscribed_ws = set()
+    unsubscribed_since: float | None = None
+    subscription_recover_count = 0
+    # 页面恢复（刷新/导航）连续失败次数；渲染进程卡死时 reload/goto 只会反复超时，需整进程重启
+    recover_fail_count = 0
+    restart_required = False
     watchdog_timeout_count = 0
     ignored_ws_log_count = 0
     heartbeat_count = 0
@@ -678,6 +691,28 @@ async def main():
 
         async with async_playwright() as playwright:
             page = await browser.launch(playwright)
+
+            async def try_recover(force_goto: bool, label: str) -> bool:
+                """恢复页面；连续失败达到上限时标记整进程重启并返回 False。"""
+                nonlocal recover_fail_count, restart_required
+                try:
+                    await browser.recover_after_timeout(force_goto=force_goto)
+                except (PlaywrightError, RuntimeError) as e:
+                    recover_fail_count += 1
+                    logger.error(
+                        f"{label}时发生异常（连续第 {recover_fail_count}/"
+                        f"{config.RECOVER_MAX_FAILURES} 次）: {e}"
+                    )
+                    if recover_fail_count >= config.RECOVER_MAX_FAILURES:
+                        logger.critical(
+                            "🔁 页面恢复连续失败，判定浏览器渲染进程卡死，退出进程交给 systemd 重启"
+                        )
+                        restart_required = True
+                        return False
+                    return True
+                recover_fail_count = 0
+                watchdog.feed()
+                return True
 
             def feed_upstream_activity(reason: str) -> None:
                 nonlocal watchdog_timeout_count
@@ -704,54 +739,71 @@ async def main():
                     return True
                 return False
 
-            def handle_ws_sent_frame(frame_data):
+            def handle_ws_sent_frame(ws, frame_data):
                 text = _decode_ws_frame_text(frame_data)
+                if config.GMGN_TARGET_CHANNEL in text:
+                    # 页面在这条连接上订阅/退订推特频道，供订阅看门狗判断推送是否还在页面 WS 上
+                    if '"unsubscribe"' in text.replace(" ", ""):
+                        subscribed_ws.discard(ws)
+                    elif ws not in subscribed_ws:
+                        subscribed_ws.add(ws)
+                        logger.success(
+                            f"📡 推特频道已在页面 WS 订阅: {_format_ws_url_for_log(ws.url)} "
+                            f"(订阅连接数: {len(subscribed_ws)})"
+                        )
+                    feed_upstream_activity("ws_sent")
+                    frame_stats.record("sent", text, "target")
+                    return
                 if handle_ws_activity_frame(text, "sent"):
                     return
-                if config.GMGN_TARGET_CHANNEL not in text:
-                    frame_stats.record("sent", text, "skipped")
-                    return
-                frame_stats.record("sent", text, "target")
+                frame_stats.record("sent", text, "skipped")
 
-            def handle_ws_frame(frame_data):
-                text = _decode_ws_frame_text(frame_data)
-                if handle_ws_activity_frame(text, "received"):
-                    return
-                feed_upstream_activity("ws_message")
-                if config.GMGN_TARGET_CHANNEL not in text:
-                    frame_stats.record("received", text, "skipped")
-                    return
-
-                frame_stats.record("received", text, "target")
+            def handle_target_frame(text: str) -> None:
                 try:
                     parsed = parse_socketio_payload(text)
                     if not parsed:
                         return
 
-                    delay_info = _format_delay_info(parsed)
-                    logger.info(f"📦 原始解析消息: {json.dumps(parsed, ensure_ascii=False)}{delay_info}")
-
-                    triggers_map = extract_triggers_map(parsed["data"])
+                    # 先投递再写日志，日志落盘不占推送时间
                     for item in parsed["data"]:
                         deduplicator.process(item)
 
+                    delay_info = _format_delay_info(parsed)
+                    logger.info(f"📦 原始解析消息: {json.dumps(parsed, ensure_ascii=False)}{delay_info}")
+                    triggers_map = extract_triggers_map(parsed["data"])
                     if triggers_map:
                         logger.info(f"🎯 动作提取简报: {triggers_map}")
                 except Exception as e:
                     logger.error(f"❌ 处理 WS 数据时发生错误: {e}")
 
+            def handle_ws_frame(frame_data):
+                text = _decode_ws_frame_text(frame_data)
+                # 推特帧优先：只做一次子串判断就进入解析，其它频道帧不影响它
+                if config.GMGN_TARGET_CHANNEL in text:
+                    feed_upstream_activity("ws_message")
+                    handle_target_frame(text)
+                    frame_stats.record("received", text, "target")
+                    return
+                if handle_ws_activity_frame(text, "received"):
+                    return
+                feed_upstream_activity("ws_message")
+                frame_stats.record("received", text, "skipped")
+
+            def handle_ws_close(ws):
+                connected_ws.discard(ws)
+                subscribed_ws.discard(ws)
+
             def on_web_socket(ws):
                 nonlocal ignored_ws_log_count, watchdog_timeout_count
                 if _is_gmgn_ws_url(ws.url):
-                    if ws.url not in connected_ws:
-                        connected_ws.add(ws.url)
-                        logger.success(f"[WS 建立连接] 监听中... {_format_ws_url_for_log(ws.url)}")
+                    connected_ws.add(ws)
+                    logger.success(f"[WS 建立连接] 监听中... {_format_ws_url_for_log(ws.url)}")
 
                     watchdog_timeout_count = 0
                     feed_upstream_activity("ws_connected")
-                    ws.on("framesent", lambda frame: handle_ws_sent_frame(frame))
+                    ws.on("framesent", lambda frame: handle_ws_sent_frame(ws, frame))
                     ws.on("framereceived", lambda frame: handle_ws_frame(frame))
-                    ws.on("close", lambda _: connected_ws.discard(ws.url))
+                    ws.on("close", lambda _: handle_ws_close(ws))
                 elif "gmgn.ai" in ws.url and ignored_ws_log_count < 5:
                     ignored_ws_log_count += 1
                     logger.debug(f"忽略非监控 WS: {_format_ws_url_for_log(ws.url)}")
@@ -848,11 +900,31 @@ async def main():
                         )
                     force_goto = not connected_ws or watchdog_timeout_count >= 3
                     logger.info(f"尝试恢复网页结构... ({'完整导航' if force_goto else '普通刷新'})")
-                    try:
-                        await browser.recover_after_timeout(force_goto=force_goto)
-                        watchdog.feed()
-                    except Exception as e:
-                        logger.error(f"刷新重连时发生异常: {e}")
+                    if not await try_recover(force_goto, "刷新重连"):
+                        break
+                    unsubscribed_since = None
+                    continue
+
+                # 订阅看门狗：心跳正常但页面 WS 上没有推特订阅时（GMGN 改版/降级到 Worker），
+                # 普通看门狗不会触发，这里超过宽限期就整页重新导航
+                # 连续恢复失败时宽限期翻倍（上限 32 倍），避免 GMGN 彻底改版时频繁刷页面
+                now = time.time()
+                grace = config.GMGN_SUBSCRIPTION_GRACE_SECONDS * (2 ** min(subscription_recover_count, 5))
+                if subscribed_ws:
+                    unsubscribed_since = None
+                    subscription_recover_count = 0
+                elif unsubscribed_since is None:
+                    unsubscribed_since = now
+                elif now - unsubscribed_since >= grace:
+                    subscription_recover_count += 1
+                    logger.warning(
+                        f"⚠️ 订阅看门狗警报: {now - unsubscribed_since:.0f}秒内页面 WS 上没有 "
+                        f"{config.GMGN_TARGET_CHANNEL} 订阅（当前连接数: {len(connected_ws)}，"
+                        f"第 {subscription_recover_count} 次），执行完整导航"
+                    )
+                    if not await try_recover(True, "订阅看门狗恢复"):
+                        break
+                    unsubscribed_since = time.time()
     except Exception as e:
         if shutdown_event.is_set() and "Target page, context or browser has been closed" in str(e):
             logger.info("停止期间浏览器上下文已关闭，忽略 Playwright 关闭信号。")
@@ -864,3 +936,7 @@ async def main():
         await storage.close()
         await browser.close()
         vdisplay.stop()
+
+    if restart_required:
+        # 非 0 退出，交给 systemd（Restart=always）整进程重启
+        raise SystemExit(1)
