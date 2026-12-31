@@ -4,6 +4,7 @@ import re
 from contextlib import suppress
 
 from playwright.async_api import BrowserContext, Page, Playwright
+from playwright.async_api import Error as PlaywrightError
 from loguru import logger
 
 from . import config
@@ -352,6 +353,16 @@ class BrowserManager:
         await self.page.wait_for_timeout(5000)
         await self.switch_to_mine_tab()
         await self.save_screenshot()
+
+    async def is_responsive(self, timeout: float) -> bool:
+        """渲染进程能否在 timeout 秒内执行一段最简单的脚本；JS 死循环时会超时。"""
+        if not self.page:
+            return False
+        try:
+            await asyncio.wait_for(self.page.evaluate("1"), timeout=timeout)
+        except (asyncio.TimeoutError, PlaywrightError):
+            return False
+        return True
 
     async def close(self):
         if self.context:

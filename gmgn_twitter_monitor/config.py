@@ -28,6 +28,10 @@ WATCHDOG_TIMEOUT = 120
 WATCHDOG_POLL_INTERVAL = 5
 # 页面刷新/导航连续失败多少次后退出进程，交给 systemd 整体重启（渲染进程卡死时 reload 永远超时）
 RECOVER_MAX_FAILURES = _int_env("RECOVER_MAX_FAILURES", 3)
+# 页面卡死探测：GMGN 页面约每 5 秒发一次 WS 心跳，静默这么多秒就探测渲染进程是否还能执行脚本
+PAGE_STALL_SECONDS = _int_env("PAGE_STALL_SECONDS", 20)
+# 探测脚本的超时秒数；超时即判定渲染进程卡死，立即重启
+PAGE_PROBE_TIMEOUT = _int_env("PAGE_PROBE_TIMEOUT", 5)
 XVFB_WIDTH = 1920
 XVFB_HEIGHT = 1080
 

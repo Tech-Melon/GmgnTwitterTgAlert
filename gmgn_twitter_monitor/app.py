@@ -8,6 +8,7 @@ import signal
 import subprocess
 import time
 from collections import Counter
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
@@ -564,15 +565,45 @@ class WSFrameStats:
 # ---------------------------------------------------------------------------
 #  主入口
 # ---------------------------------------------------------------------------
-def _cleanup_orphan_processes() -> None:
+def _cleanup_orphan_processes(targets: tuple[str, ...] = ("chromium", "Xvfb"), signal_name: str = "TERM") -> None:
     """清理上次异常退出遗留的孤儿进程（Xvfb / Chromium）。"""
-    for target in ("chromium", "Xvfb"):
+    for target in targets:
         result = subprocess.run(
-            ["pkill", "-u", os.environ.get("USER", "ubuntu"), "-f", target],
+            ["pkill", f"-{signal_name}", "-u", os.environ.get("USER", "ubuntu"), "-f", target],
             capture_output=True,
+            check=False,
         )
         killed = result.returncode == 0
         logger.info(f"清理孤儿 {target} 进程: {'✅ 已清理' if killed else '⬜ 无残留'}")
+
+
+def _renderer_cpu_ticks() -> dict[int, int]:
+    """读取 Playwright Chromium 渲染进程累计 CPU 节拍（utime + stime）。"""
+    ticks: dict[int, int] = {}
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            cmdline = (proc / "cmdline").read_bytes()
+            if b"--type=renderer" not in cmdline or b"ms-playwright" not in cmdline:
+                continue
+            fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+            ticks[int(proc.name)] = int(fields[11]) + int(fields[12])
+        except (OSError, ValueError, IndexError):
+            continue
+    return ticks
+
+
+async def _sample_renderer_cpu(interval: float = 1.0) -> str:
+    """采样 interval 秒内各渲染进程 CPU 占用，用于卡死时留证。"""
+    before = _renderer_cpu_ticks()
+    await asyncio.sleep(interval)
+    after = _renderer_cpu_ticks()
+    hz = os.sysconf("SC_CLK_TCK")
+    usage = sorted(
+        ((after[pid] - before[pid]) / hz / interval * 100, pid) for pid in after if pid in before
+    )
+    return ", ".join(f"pid {pid} {pct:.0f}%" for pct, pid in reversed(usage[-3:])) or "未知"
 
 
 def _build_distributor_hub(storage: SQLiteStorage | None = None) -> DistributorHub:
@@ -677,6 +708,7 @@ async def main():
     # 页面恢复（刷新/导航）连续失败次数；渲染进程卡死时 reload/goto 只会反复超时，需整进程重启
     recover_fail_count = 0
     restart_required = False
+    last_probe_at = 0.0
     watchdog_timeout_count = 0
     ignored_ws_log_count = 0
     heartbeat_count = 0
@@ -886,6 +918,25 @@ async def main():
                     break
                 except asyncio.TimeoutError:
                     pass
+
+                # 页面卡死探测：GMGN 页面每 ~5s 发一次 WS 心跳，静默超过 PAGE_STALL_SECONDS 就探测
+                # 渲染进程能否执行脚本。卡死（JS 死循环，CPU 100%）时 reload/goto 只会反复超时，
+                # 直接杀掉 Chromium 并退出进程交给 systemd 重启，约 1 分钟内恢复
+                idle = watchdog.time_since_last_msg()
+                now = time.time()
+                if idle >= config.PAGE_STALL_SECONDS and now - last_probe_at >= config.PAGE_STALL_SECONDS:
+                    last_probe_at = now
+                    if not await browser.is_responsive(config.PAGE_PROBE_TIMEOUT):
+                        cpu = await _sample_renderer_cpu()
+                        logger.critical(
+                            f"🧊 页面卡死: {idle:.0f}秒无 WS 帧，且 {config.PAGE_PROBE_TIMEOUT}秒内无法执行脚本"
+                            f"（渲染进程 CPU: {cpu}），杀掉 Chromium 并重启进程"
+                        )
+                        _cleanup_orphan_processes(("chromium",), signal_name="KILL")
+                        restart_required = True
+                        break
+                    logger.warning(f"⏸ {idle:.0f}秒无 WS 帧，页面仍可执行脚本，交给看门狗处理")
+
                 if watchdog.is_timed_out():
                     time_since_last_msg = watchdog.time_since_last_msg()
                     watchdog_timeout_count += 1
